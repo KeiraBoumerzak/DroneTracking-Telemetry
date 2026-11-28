@@ -1,3 +1,7 @@
+/* stats.c - statistics over the last 30 s (spec NM4): mean / min / max of
+ * light, temperature, humidity, |acceleration| and |angular velocity|.
+ * The sensor threads add samples; every 30 s a timer wakes the stats thread,
+ * which computes the results; data_tx prints them in NORMAL mode. */
 #include <zephyr/kernel.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -8,19 +12,21 @@
 #define STATS_STACK_SIZE 1024
 #define STATS_THREAD_PRIORITY   9
 
-K_MUTEX_DEFINE(stats_mutex);
-K_MUTEX_DEFINE(stats_imu_mutex);
-K_MUTEX_DEFINE(stats_env_mutex);
+K_MUTEX_DEFINE(stats_mutex);        /* protects the results      */
+K_MUTEX_DEFINE(stats_imu_mutex);    /* protects the IMU sums     */
+K_MUTEX_DEFINE(stats_env_mutex);    /* protects the env sums     */
 
 K_SEM_DEFINE(stat_sem, 0, 1);
 
 static Stats stats = {0};
+static bool stats_new = false;      /* true when new results are waiting for data_tx */
 static StatAccumulator lightAccumulator = {0};
 static StatAccumulator tempAccumulator = {0};
 static StatAccumulator humAccumulator = {0};
 static StatAccumulator accelAccumulator = {0};
 static StatAccumulator angVelAccumulator = {0};
 
+/* timer callback (interrupt context): only wakes the stats thread */
 static void stat_timer_cb(struct k_timer *timer)
 {
     k_sem_give(&stat_sem);
@@ -39,91 +45,68 @@ float calculate_angular_velocity(float gx, float gy, float gz)
 
 float calculate_mean(StatAccumulator in)
 {
-    return (float)(in.sum/in.count);
+    if (in.count == 0) {
+        return 0.0f;                 /* no samples in this window: avoid dividing by 0 */
+    }
+    return (float)(in.sum / in.count);
 }
 
+/* add one value: update min, max, sum and count */
+static void accumulate(StatAccumulator *a, float value)
+{
+    if (a->count == 0) {
+        a->min = value;              /* first value of the window */
+        a->max = value;
+    } else {
+        if (value > a->max) {
+            a->max = value;
+        }
+        if (value < a->min) {
+            a->min = value;
+        }
+    }
+    a->sum += (double)value;
+    a->count += 1;
+}
 
-
-void math_add_imu_sample(float ax, float ay, float az,float gx, float gy, float gz)
+void math_add_imu_sample(float ax, float ay, float az, float gx, float gy, float gz)
 {
     if (k_mutex_lock(&stats_imu_mutex, K_FOREVER) == 0)
     {
-        float acceleration = calculate_acceleration(ax, ay, az);
-        float angularVelocity = calculate_angular_velocity(gx, gy, gz);
-        if(accelAccumulator.count == 0)
-        {
-            accelAccumulator.max = acceleration;
-            accelAccumulator.min = acceleration;
-        }else if(acceleration >= accelAccumulator.max ) {
-            accelAccumulator.max = acceleration;
-        } else accelAccumulator.min = acceleration;
-        accelAccumulator.sum += (double)acceleration;
-        accelAccumulator.count += 1;
-
-        if(angVelAccumulator.count == 0)
-        {
-            angVelAccumulator.max = angularVelocity;
-            angVelAccumulator.min = angularVelocity;
-        }else if(angularVelocity >= angVelAccumulator.max ) {
-            angVelAccumulator.max = angularVelocity;
-        } else angVelAccumulator.min = angularVelocity;
-        angVelAccumulator.sum += (double)angularVelocity;
-        angVelAccumulator.count += 1;
-
+        accumulate(&accelAccumulator, calculate_acceleration(ax, ay, az));
+        accumulate(&angVelAccumulator, calculate_angular_velocity(gx, gy, gz));
         k_mutex_unlock(&stats_imu_mutex);
     }
 }
 
-void math_add_env_sample(float light, float hum, float temp)
+void math_add_env_sample(float light, float temp, float hum)
 {
     if (k_mutex_lock(&stats_env_mutex, K_FOREVER) == 0)
     {
-        if(lightAccumulator.count == 0)
-        {
-            lightAccumulator.max = light;
-            lightAccumulator.min = light;
-        }else if(light >= lightAccumulator.max ) {
-            lightAccumulator.max = light;
-        } else lightAccumulator.min = light;
-
-        lightAccumulator.sum += (double)light;
-        lightAccumulator.count += 1;
-
-        if(humAccumulator.count == 0)
-        {
-            humAccumulator.max = hum;
-            humAccumulator.min = hum;
-        }else if(hum >= humAccumulator.max ) {
-            humAccumulator.max = hum;
-        } else humAccumulator.min = hum;
-        humAccumulator.sum += (double)hum;
-        humAccumulator.count += 1;
-
-        if(tempAccumulator.count == 0)
-        {
-            tempAccumulator.max = temp;
-            tempAccumulator.min = temp;
-        }else if(temp >= tempAccumulator.max ) {
-            tempAccumulator.max = temp;
-        } else tempAccumulator.min = temp;
-        tempAccumulator.sum += (double)temp;
-        tempAccumulator.count += 1;
-
+        accumulate(&lightAccumulator, light);
+        accumulate(&tempAccumulator, temp);
+        accumulate(&humAccumulator, hum);
         k_mutex_unlock(&stats_env_mutex);
     }
-
 }
 
 bool math_get_stats(Stats *out)
 {
+    bool ready = false;
+
+    if (out == NULL) {
+        return false;
+    }
     if (k_mutex_lock(&stats_mutex, K_FOREVER) != 0) {
         return false;
     }
-
-    out = &stats;
-
+    if (stats_new) {
+        *out = stats;                /* copy the results (not the pointer) */
+        stats_new = false;           /* give each result only once */
+        ready = true;
+    }
     k_mutex_unlock(&stats_mutex);
-    return true;
+    return ready;
 }
 
 static void stats_thread_entry(void *p1, void *p2, void *p3)
@@ -136,8 +119,9 @@ static void stats_thread_entry(void *p1, void *p2, void *p3)
 
     while (1)
     {
-        k_sem_take(&stat_sem, K_FOREVER);
+        k_sem_take(&stat_sem, K_FOREVER);    /* sleep until the 30 s timer */
 
+        /* take the sums of the last 30 s and start a new window */
         k_mutex_lock(&stats_imu_mutex, K_FOREVER);
         aux_accel = accelAccumulator;
         aux_angVel = angVelAccumulator;
@@ -172,9 +156,9 @@ static void stats_thread_entry(void *p1, void *p2, void *p3)
         result.temp.min = aux_temp.min;
         result.temp.mean = calculate_mean(aux_temp);
 
-
         k_mutex_lock(&stats_mutex, K_FOREVER);
         stats = result;
+        stats_new = true;            /* data_tx prints it in NORMAL */
         k_mutex_unlock(&stats_mutex);
     }
 }
@@ -190,5 +174,5 @@ K_THREAD_DEFINE(stats_tid,
 int stat_init(void)
 {
     k_timer_start(&stat_timer, K_SECONDS(STATS_WINDOW_S), K_SECONDS(STATS_WINDOW_S));
-    return true;
+    return 0;
 }
