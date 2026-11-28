@@ -1,2 +1,14 @@
+# Zephyr / west build output (generated, never commit - AC6)
 build/
+build*/
+*.bin
+*.hex
+*.elf
+*.map
+# editor / personal settings
 .vscode/
+.idea/
+*.swp
+# OS files
+.DS_Store
+Thumbs.db
