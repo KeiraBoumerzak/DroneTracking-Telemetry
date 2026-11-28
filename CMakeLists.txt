@@ -8,10 +8,10 @@ target_sources(app PRIVATE
     src/sensor/gps.c
     src/control/app.c
     src/control/stats.c
+    src/control/motion.c
     src/control/button_handler.c
     src/control/data_tx.c
     src/actuator/rgb.c
-    
 )
 
 target_include_directories(app PRIVATE include)
