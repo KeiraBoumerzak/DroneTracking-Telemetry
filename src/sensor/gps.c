@@ -13,6 +13,7 @@
 #define GPS_RING_SIZE 2048     /* 9600 baud = ~960 bytes/s, thread reads every 1-2 s */
 #define NMEA_LINE_SIZE 96
 #define GGA_FIELD_COUNT 15
+#define GPS_TIMEOUT_MS  5000   /* no GGA line for 5 s = GPS unplugged or silent */
 
 K_SEM_DEFINE(gps_sem, 0, 1);
 
@@ -113,6 +114,24 @@ static bool next_nmea_line(char *line, size_t capacity)
 * example with fix:    $GPGGA,123519,4024.123,N,00341.456,W,1,08,0.9,650.0,M,...
  * example without fix: $GPGGA,123519,,,,,0,03,,,M,...   (position fields are empty)
  * fields: [2] lat [3] N/S [4] lon [5] E/W [6] fix [7] sats [9] altitude */
+/* read the UTC time from GGA field 1: "hhmmss" or "hhmmss.sss".
+ * Returns false if the field is empty (no time yet) or not a valid time. */
+static bool parse_gga_time(const char *field, int *h, int *m, int *s)
+{
+    *h = 0;
+    *m = 0;
+    *s = 0;
+    for (int i = 0; i < 6; i++) {
+        if (field[i] < '0' || field[i] > '9') {
+            return false;                 /* empty or not digits */
+        }
+    }
+    *h = (field[0] - '0') * 10 + (field[1] - '0');
+    *m = (field[2] - '0') * 10 + (field[3] - '0');
+    *s = (field[4] - '0') * 10 + (field[5] - '0');
+    return *h < 24 && *m < 60 && *s < 61;   /* 60 = leap second */
+}
+
 static bool parse_gga_line(const char *line,
                            int *fix,
                            int *satellites,
@@ -120,7 +139,8 @@ static bool parse_gga_line(const char *line,
                            char *lat_hemisphere,
                            double *lon_nmea,
                            char *lon_hemisphere,
-                           double *alt)
+                           double *alt,
+                           int *utc_h, int *utc_m, int *utc_s, bool *utc_ok)
 {
     char copy[NMEA_LINE_SIZE];
     char *fields[GGA_FIELD_COUNT];
@@ -130,7 +150,8 @@ static bool parse_gga_line(const char *line,
     if (line == NULL || fix == NULL || satellites == NULL ||
         lat_nmea == NULL || lat_hemisphere == NULL ||
         lon_nmea == NULL || lon_hemisphere == NULL ||
-        alt == NULL) {
+        alt == NULL || utc_h == NULL || utc_m == NULL || utc_s == NULL ||
+        utc_ok == NULL) {
         return false;
     }
 
@@ -169,6 +190,9 @@ static bool parse_gga_line(const char *line,
         strcmp(fields[0] + strlen(fields[0]) - 3, "GGA") != 0) {
         return false;
     }
+
+    /* new: UTC time (field 1). The GPS often sends the time even without a fix */
+    *utc_ok = parse_gga_time(fields[1], utc_h, utc_m, utc_s);
 
     /* change: read fix (field 6) and satellites (field 7) FIRST,
      * because they are always there, even without a fix */
@@ -266,6 +290,9 @@ static bool convert_gga_position(double lat_nmea,
 
 static void gps_thread_entry(void *p1, void *p2, void *p3)
 {
+	int64_t last_gga_ms = k_uptime_get();   /* time of the last valid GGA line */
+	bool timed_out = false;                 /* already reported "no GPS"? */
+
 	while (1)
 	{
 		k_sem_take(&gps_sem, K_FOREVER);
@@ -281,11 +308,17 @@ static void gps_thread_entry(void *p1, void *p2, void *p3)
 			double lon_deg;
 			char lon_h;
 			double alt;
+			int utc_h, utc_m, utc_s;
+			bool utc_ok;
 			if (!parse_gga_line(line,&fix,&sat,&lat_nmea,
                                 &lat_h,&lon_nmea,
-                                &lon_h,&alt)) {
+                                &lon_h,&alt,
+                                &utc_h,&utc_m,&utc_s,&utc_ok)) {
                 continue;
             }
+            last_gga_ms = k_uptime_get();       /* the GPS is talking */
+            timed_out = false;
+            fsm_update_gps_time(utc_ok, (uint8_t)utc_h, (uint8_t)utc_m, (uint8_t)utc_s);
             if (fix == 0)
 			{
                 fsm_update_gps_data(0, (uint8_t)sat, 0.0, 0.0, 0.0f);
@@ -298,14 +331,23 @@ static void gps_thread_entry(void *p1, void *p2, void *p3)
                 continue;
             }
 
-            fsm_update_gps_data(1, (uint8_t)sat,
+            fsm_update_gps_data((uint8_t)fix, (uint8_t)sat,   /* real fix quality: 1 GPS, 2 DGPS */
                                 lat_deg,lon_deg,
                                 (float)alt);
+        }
+
+        /* new: no GGA line for 5 s -> GPS unplugged or silent.
+         * Report "no fix, 0 satellites" once (flag 0x0002 goes on);
+         * the last valid position is kept (spec 2.4.9). */
+        if (!timed_out && k_uptime_get() - last_gga_ms > GPS_TIMEOUT_MS) {
+            fsm_update_gps_data(0, 0, 0.0, 0.0, 0.0f);
+            fsm_update_gps_time(false, 0, 0, 0);
+            timed_out = true;
         }
     }
 }
 
-/* start the GPS: UART interrupt, 1 s timer, GPS thread */
+/* start the GPS: UART interrupt, timer (2 s in TEST), GPS thread */
 int gps_init(void)
 {
     if (!device_is_ready(uart)) {
@@ -323,7 +365,9 @@ int gps_init(void)
 
     uart_irq_rx_enable(uart);
 
-    k_timer_start(&gps_timer, K_SECONDS(1), K_SECONDS(1));
+    /* the board starts in TEST, where every sensor runs every 2 s.
+     * app.c restarts this timer with 1 s when we go to NORMAL / SIMU. */
+    k_timer_start(&gps_timer, K_MSEC(2000), K_MSEC(2000));
 
     k_tid_t tid = k_thread_create(&gps_thread_data,
                                   gps_thread_stack,
