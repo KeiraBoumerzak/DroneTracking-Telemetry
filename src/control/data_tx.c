@@ -38,7 +38,6 @@ static bool append_field(char *frame, size_t capacity, size_t *used,
 
 static size_t build_simu_frame(const TelemetryPacket *p, char *frame, size_t capacity)
 {
-    TelemetryPacket packet;
     size_t used = 0;
     uint8_t checksum = 0;
     uint32_t timestamp;
@@ -51,7 +50,7 @@ static size_t build_simu_frame(const TelemetryPacket *p, char *frame, size_t cap
 
     timestamp = k_uptime_get_32();
 
-    if(fix)
+    if(p->fix)
         aux_sats = (unsigned int)p->sats;
     else
         aux_sats = 0;
@@ -64,27 +63,28 @@ static size_t build_simu_frame(const TelemetryPacket *p, char *frame, size_t cap
     }
     used = (size_t)written;
 
-    if (!append_field(frame, capacity, &used, "%+010.6f,", p->lat, 10) ||
-        !append_field(frame, capacity, &used, "%+011.6f,", p->lon, 11) ||
-        !append_field(frame, capacity, &used, "%+08.1f,", p->alt, 8) ||
-        !append_field(frame, capacity, &used, "%+08.2f,", p->x, 8) ||
-        !append_field(frame, capacity, &used, "%+08.2f,", p->y, 8) ||
-        !append_field(frame, capacity, &used, "%+08.2f,", p->z, 8) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->vx, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->vy, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->vz, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->roll, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->pitch, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->yaw, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->ax, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->ay, 7) ||
-        !append_field(frame, capacity, &used, "%+07.2f,", p->az, 7) ||
-        !append_field(frame, capacity, &used, "%+07.1f,", p->gx, 7) ||
-        !append_field(frame, capacity, &used, "%+07.1f,", p->gy, 7) ||
-        !append_field(frame, capacity, &used, "%+07.1f,", p->gz, 7) ||
-        !append_field(frame, capacity, &used, "%05.1f,", p->light, 5) ||
-        !append_field(frame, capacity, &used, "%+06.1f,", p->temp, 6) ||
-        !append_field(frame, capacity, &used, "%05.1f,", p->hum, 5)) {
+    /* expected_width includes the comma appended by each format string. */
+    if (!append_field(frame, capacity, &used, "%+010.6f,", p->lat, 11) ||
+        !append_field(frame, capacity, &used, "%+011.6f,", p->lon, 12) ||
+        !append_field(frame, capacity, &used, "%+08.1f,", p->alt, 9) ||
+        !append_field(frame, capacity, &used, "%+08.2f,", p->x, 9) ||
+        !append_field(frame, capacity, &used, "%+08.2f,", p->y, 9) ||
+        !append_field(frame, capacity, &used, "%+08.2f,", p->z, 9) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->vx, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->vy, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->vz, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->roll, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->pitch, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->yaw, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->ax, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->ay, 8) ||
+        !append_field(frame, capacity, &used, "%+07.2f,", p->az, 8) ||
+        !append_field(frame, capacity, &used, "%+07.1f,", p->gx, 8) ||
+        !append_field(frame, capacity, &used, "%+07.1f,", p->gy, 8) ||
+        !append_field(frame, capacity, &used, "%+07.1f,", p->gz, 8) ||
+        !append_field(frame, capacity, &used, "%05.1f,", p->light, 6) ||
+        !append_field(frame, capacity, &used, "%+06.1f,", p->temp, 7) ||
+        !append_field(frame, capacity, &used, "%05.1f,", p->hum, 6)) {
         return 0;
     }
 
