@@ -12,7 +12,7 @@
 static const struct device *i2c = DEVICE_DT_GET(DT_ALIAS(sensor_i2c));
 
 static float gyro_bias[3] = {0, 0, 0};   /* gyro offset, measured at start-up */
-static float acc_bias[2] = {0, 0};       /* acc X, Y offset, measured at start-up (board flat) */
+static float acc_bias[3] = {0, 0, 0};       /* acc X, Y offset, measured at start-up (board flat) */
 
 /*                          MPU6050                              */
 /* ============================================================ */
@@ -83,7 +83,7 @@ static bool imu_read(float acc[3], float gyro[3])
 		acc[i]  = a / 8192.0f * 9.81f;   /* +-4 g: 8192 per g -> m/s2 */
 		gyro[i] = g / 65.5f;             /* +-500 deg/s: 65.5 per deg/s */
 	}
-	acc[2] = acc[2] - ACC_Z_OFFSET;      /* remove the measured Z offset */
+	//acc[2] = acc[2] - ACC_Z_OFFSET;      /* remove the measured Z offset */
 	return true;
 }
 
@@ -179,7 +179,7 @@ static bool imu_calibrate(void)
 {
 	float acc[3], gyro[3];
 	float sum[3] = {0, 0, 0};
-	float acc_sum[2] = {0, 0};
+	float acc_sum[3] = {0, 0, 0};
 
 	for (int n = 0; n < CAL_LOOPS; n++) {
 		if (!imu_read(acc, gyro)) {
@@ -190,13 +190,17 @@ static bool imu_calibrate(void)
 		}
 		acc_sum[0] = acc_sum[0] + acc[0];      /* X */
 		acc_sum[1] = acc_sum[1] + acc[1];      /* Y */
+		acc_sum[2] = acc_sum[2] + acc[2];
 		k_msleep(IMU_PERIOD_MS);               /* 20 ms between samples */
 	}
 	for (int i = 0; i < 3; i++) {
 		gyro_bias[i] = sum[i] / CAL_LOOPS;     /* average = gyro offset */
 	}
-	acc_bias[0] = acc_sum[0] / CAL_LOOPS;      /* average = acc X offset */
-	acc_bias[1] = acc_sum[1] / CAL_LOOPS;      /* average = acc Y offset */
+	/* Calibration is performed with the board flat. These are sensor zero-g
+	 * offsets; subtract them but retain the +1 g gravity vector on Z. */
+	acc_bias[0] = acc_sum[0] / CAL_LOOPS;
+	acc_bias[1] = acc_sum[1] / CAL_LOOPS;
+	acc_bias[2] = (acc_sum[2] / CAL_LOOPS) - 9.81f;
 	SENSOR_DBG("gyro calibrated: %+.2f %+.2f %+.2f deg/s\n",
 	           (double)gyro_bias[0], (double)gyro_bias[1], (double)gyro_bias[2]);
 	SENSOR_DBG("acc  calibrated: X %+.2f  Y %+.2f m/s2\n",
@@ -273,8 +277,9 @@ static void imu_thread(void *p1, void *p2, void *p3)
 			for (int i = 0; i < 3; i++) {
 				gyro[i] = gyro[i] - gyro_bias[i];
 			}
-			acc[0] = acc[0] - acc_bias[0];     /* remove the acc X offset */
-			acc[1] = acc[1] - acc_bias[1];     /* remove the acc Y offset */
+			acc[0] = acc[0] - acc_bias[0];
+			acc[1] = acc[1] - acc_bias[1];
+			acc[2] = acc[2] - acc_bias[2];
 
 			/* send the IMU values to the app and to the statistics */
 			fsm_update_imu_data(acc[0], acc[1], acc[2],
