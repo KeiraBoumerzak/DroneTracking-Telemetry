@@ -11,7 +11,6 @@
  *   -> offset = (8.00 - 11.6) / 2 = -1.80 */
 /* WHO_AM_I on our board: 0x68*/
 #define MPU_ADDR       0x68
-#define ACC_Z_OFFSET   (-1.80f)
 #define CAL_LOOPS      100         /* gyro calibration: 100 samples x 20 ms = 2 s */
 
 /* ================= Si7021 ================= */
